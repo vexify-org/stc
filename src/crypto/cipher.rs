@@ -1,12 +1,12 @@
 //! ChaCha20-Poly1305 加密/解密
 //!
-//! 每个包使用 128-bit Salt + 64-bit nonce 组合作为完整 IV（192-bit 总随机性）
-//! 比标准 TLS 的 96-bit IV 多了一倍
+//! 加密/解密统一使用调用方提供的 96-bit nonce + AAD。
+//! nonce 由握手层用「每连接单调递增计数器 + 方向位」构造，
+//! 保证了同一条连接下密文 nonce 不会复用（避免随机化 nonce 的碰撞风险）。
 
 use crate::common::{StcError, StcResult};
-use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use rand::RngCore;
 
 /// STC 加密器，维护对称加密状态
 pub struct StcCipher {
@@ -21,40 +21,19 @@ impl StcCipher {
         Self { cipher }
     }
 
-    /// 加密数据：自动混合 salt 到 nonce
+    /// 加密数据
     ///
-    /// nonce 构造（96-bit）:
-    ///   [0..64]  = random salt (取 salt 的前 8 字节)
-    ///   [64..96] = sequence number (小端序)
-    ///
-    /// 剩余 8 字节的 salt 附加到密文前作为附加数据标识
-    pub fn encrypt(&self, plaintext: &[u8], salt: &[u8; 16], seq: u32) -> StcResult<Vec<u8>> {
-        // 构造 nonce: salt[0..8] || seq_le_u64(0..4)
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[0..8].copy_from_slice(&salt[0..8]);
-        nonce_bytes[8..12].copy_from_slice(&seq.to_le_bytes());
-
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        // 附加数据：salt 的后 8 字节（作为明文头附加认证）
-        let aad = &salt[8..16];
-
+    /// `nonce` 必须对同一密钥唯一（由上层保证）；`aad` 用于额外认证（如绑定帧上下文）。
+    pub fn encrypt(&self, plaintext: &[u8], nonce: &[u8; 12], aad: &[u8]) -> StcResult<Vec<u8>> {
         self.cipher
-            .encrypt(nonce, chacha20poly1305::aead::Payload { msg: plaintext, aad })
+            .encrypt(Nonce::from_slice(nonce), Payload { msg: plaintext, aad })
             .map_err(|e| StcError::Encryption(format!("encryption failed: {}", e)))
     }
 
-    /// 解密数据：使用 salt 重建 nonce
-    pub fn decrypt(&self, ciphertext: &[u8], salt: &[u8; 16], seq: u32) -> StcResult<Vec<u8>> {
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[0..8].copy_from_slice(&salt[0..8]);
-        nonce_bytes[8..12].copy_from_slice(&seq.to_le_bytes());
-
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let aad = &salt[8..16];
-
+    /// 解密数据，认证失败时返回错误
+    pub fn decrypt(&self, ciphertext: &[u8], nonce: &[u8; 12], aad: &[u8]) -> StcResult<Vec<u8>> {
         self.cipher
-            .decrypt(nonce, chacha20poly1305::aead::Payload { msg: ciphertext, aad })
+            .decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad })
             .map_err(|e| StcError::Encryption(format!("decryption failed (tampered?): {}", e)))
     }
 }
@@ -68,31 +47,42 @@ mod tests {
         let key = [0x42u8; 32];
         let cipher = StcCipher::new(&key);
 
-        let mut salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut salt);
+        let nonce = [7u8; 12];
+        let aad = b"aad-context";
 
         let plaintext = b"SaltShaker -1-RTT";
-        let encrypted = cipher.encrypt(plaintext, &salt, 42).unwrap();
-        let decrypted = cipher.decrypt(&encrypted, &salt, 42).unwrap();
+        let encrypted = cipher.encrypt(plaintext, &nonce, aad).unwrap();
+        let decrypted = cipher.decrypt(&encrypted, &nonce, aad).unwrap();
 
         assert_eq!(plaintext.to_vec(), decrypted);
     }
 
     #[test]
-    fn test_wrong_salt_fails() {
+    fn test_wrong_nonce_fails() {
         let key = [0x42u8; 32];
         let cipher = StcCipher::new(&key);
 
-        let mut salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut salt);
+        let nonce = [7u8; 12];
+        let aad = b"aad";
 
         let plaintext = b"test data";
-        let encrypted = cipher.encrypt(plaintext, &salt, 42).unwrap();
+        let encrypted = cipher.encrypt(plaintext, &nonce, aad).unwrap();
 
-        let mut wrong_salt = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut wrong_salt);
+        // 使用错误的 nonce 解密应该失败
+        let wrong_nonce = [8u8; 12];
+        assert!(cipher.decrypt(&encrypted, &wrong_nonce, aad).is_err());
+    }
 
-        // 使用错误的 salt 解密应该失败
-        assert!(cipher.decrypt(&encrypted, &wrong_salt, 42).is_err());
+    #[test]
+    fn test_tampered_plaintext_rejected() {
+        let key = [0x42u8; 32];
+        let cipher = StcCipher::new(&key);
+
+        let nonce = [1u8; 12];
+        let aad = b"aad";
+
+        let mut encrypted = cipher.encrypt(b"integrity", &nonce, aad).unwrap();
+        encrypted[0] ^= 0xff; // 篡改密文
+        assert!(cipher.decrypt(&encrypted, &nonce, aad).is_err());
     }
 }

@@ -32,6 +32,12 @@ pub struct HandshakeManager {
     handshake_timeout: Duration,
     handshake_start: Option<Instant>,
     conn_id: ConnectionId,
+    /// 本端是否为客户端（影响 nonce 方向位）
+    is_client: bool,
+    /// 客户端发起 SYN 时使用的随机盐，用于双方一致的 HKDF 派生
+    syn_salt: Option<[u8; 16]>,
+    /// 每连接单调递增包计数器，保证 nonce 不重用
+    nonce_ctr: u64,
 }
 
 impl HandshakeManager {
@@ -51,6 +57,9 @@ impl HandshakeManager {
             handshake_timeout,
             handshake_start: None,
             conn_id,
+            is_client: true,
+            syn_salt: None,
+            nonce_ctr: 0,
         }
     }
 
@@ -69,6 +78,9 @@ impl HandshakeManager {
             handshake_timeout,
             handshake_start: None,
             conn_id: 0,
+            is_client: false,
+            syn_salt: None,
+            nonce_ctr: 0,
         }
     }
 
@@ -76,35 +88,42 @@ impl HandshakeManager {
     pub fn initiate_handshake(&mut self) -> StcResult<StcFrame> {
         self.handshake_start = Some(Instant::now());
         self.key_exchange = Some(KeyExchange::new());
+        let client_pub = self.key_exchange.as_ref().unwrap().public_key_bytes();
+
+        // SYN 的随机盐作为双方 HKDF 派生的唯一盐，需在 SYN-ACK 阶段复用
+        let has_ticket = self.session_cache.get("default").is_some();
 
         // 检查是否有可用票据
-        if let Some(ticket) = self.session_cache.get("default") {
+        let frame = if has_ticket {
+            let ticket = self.session_cache.get("default").unwrap();
             info!("Using -1-RTT ticket for fast reconnect");
             self.current_ticket = Some(ticket.clone());
             self.state = HandshakeState::TicketSent;
 
-            // 序列化票据
             let ticket_bytes = self.serialize_ticket(&ticket)?;
-
-            Ok(StcFrame::new_syn(
+            StcFrame::new_syn(
                 self.conn_id,
                 self.local_fingerprint.0.to_vec(),
+                client_pub,
                 Some(ticket_bytes),
-            ))
+            )
         } else {
-            // 没有票据，普通 SYN
             info!("No cached ticket, performing full handshake");
             self.state = HandshakeState::SynSent;
 
-            Ok(StcFrame::new_syn(
+            StcFrame::new_syn(
                 self.conn_id,
                 self.local_fingerprint.0.to_vec(),
+                client_pub,
                 None,
-            ))
-        }
+            )
+        };
+
+        self.syn_salt = Some(frame.salt);
+        Ok(frame)
     }
 
-    /// 服务端：处理收到的 SYN
+    /// 服务端：处理收到的 SYN，完成 X25519 密钥协商并发送 SYN-ACK
     pub fn handle_syn(&mut self, frame: &StcFrame, peer_addr: SocketAddr) -> StcResult<StcFrame> {
         self.handshake_start = Some(Instant::now());
         self.conn_id = frame.conn_id;
@@ -119,7 +138,16 @@ impl HandshakeManager {
 
         self.state = HandshakeState::SynReceived;
 
-        // 生成新票据
+        // 解析客户端公钥，完成真正的 X25519 DH 协商
+        let client_pub = self.parse_client_public_key(&frame.payload)?;
+        let ke = self.key_exchange.as_ref().unwrap();
+        let shared = ke.diffie_hellman(&client_pub)?;
+
+        // 双方统一使用 SYN 帧携带的随机盐派生会话密钥
+        let key = key_exchange::derive_key(&shared, &frame.salt, b"stc-saltshaker-v1")?;
+        self.cipher = Some(StcCipher::new(&key));
+
+        // 生成新票据（密钥材料由服务端主密钥加密）
         let ticket = self.issue_ticket()?;
         let ticket_bytes = self.serialize_ticket(&ticket)?;
 
@@ -138,9 +166,9 @@ impl HandshakeManager {
 
         let shared = ke.diffie_hellman(&server_pub)?;
 
-        // 使用帧中的 salt 作为 HKDF salt
-        let salt = &frame.salt;
-        let key = key_exchange::derive_key(&shared, salt, b"stc-saltshaker-v1")?;
+        // 使用发起握手时相同的 SYN 随机盐派生，保证与对端一致
+        let salt = self.syn_salt.ok_or(StcError::Handshake("no syn salt".into()))?;
+        let key = key_exchange::derive_key(&shared, &salt, b"stc-saltshaker-v1")?;
 
         self.cipher = Some(StcCipher::new(&key));
         self.state = HandshakeState::Connected;
@@ -181,6 +209,44 @@ impl HandshakeManager {
     /// 获取当前加密器（可变引用）
     pub fn cipher_mut(&mut self) -> Option<&mut StcCipher> {
         self.cipher.as_mut()
+    }
+
+    /// 构建 96-bit nonce：64-bit 包计数 + 方向位，保证同连接下不重用
+    fn build_nonce(seq: u64, is_client_sender: bool) -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        nonce[0..8].copy_from_slice(&seq.to_le_bytes());
+        nonce[8] = if is_client_sender { 0x01 } else { 0x02 };
+        nonce
+    }
+
+    /// 加密应用层数据，返回 (seq, salt, ciphertext)
+    ///
+    /// 加密方向固定为本端发送方向；nonce 由递增计数 + 方向位保证唯一。
+    pub fn encrypt_secret(&mut self, plaintext: &[u8]) -> StcResult<(u32, [u8; 16], Vec<u8>)> {
+        let cipher = self.cipher.as_ref()
+            .ok_or_else(|| StcError::Encryption("no cipher established".into()))?;
+
+        self.nonce_ctr += 1;
+        let seq = self.nonce_ctr;
+        let nonce = Self::build_nonce(seq, self.is_client);
+
+        // salt 作为 AAD 绑定帧上下文（帧内仍携带，但不参与 nonce 构造）
+        let mut salt = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut salt);
+
+        let ct = cipher.encrypt(plaintext, &nonce, &salt)?;
+        Ok((seq as u32, salt, ct))
+    }
+
+    /// 解密对端发来的数据。seq 为帧内携带的发送端计数器。
+    pub fn decrypt_secret(&self, seq: u32, salt: &[u8; 16], ciphertext: &[u8]) -> StcResult<Vec<u8>> {
+        let cipher = self.cipher.as_ref()
+            .ok_or_else(|| StcError::Encryption("no cipher established".into()))?;
+
+        // 对端发送方向与本端相反
+        let peer_sender = !self.is_client;
+        let nonce = Self::build_nonce(seq as u64, peer_sender);
+        cipher.decrypt(ciphertext, &nonce, salt)
     }
 
     /// 获取连接 ID
@@ -234,14 +300,34 @@ impl HandshakeManager {
     }
 
     fn parse_public_key(&self, payload: &[u8]) -> StcResult<Vec<u8>> {
+        self.read_len_prefixed(payload, 0, 32)
+    }
+
+    /// 从 SYN 载荷中解析客户端公钥（fp_len + fp + pk_len + pk）
+    fn parse_client_public_key(&self, payload: &[u8]) -> StcResult<Vec<u8>> {
         if payload.len() < 4 {
-            return Err(StcError::InvalidFrame("SYN-ACK payload too short".into()));
+            return Err(StcError::InvalidFrame("SYN payload too short".into()));
         }
-        let key_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-        let start = 4;
-        let end = start + key_len;
-        if payload.len() < end || key_len != 32 {
-            return Err(StcError::InvalidFrame("public key length mismatch".into()));
+        let fp_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        let pk_offset = 4 + fp_len;
+        self.read_len_prefixed(payload, pk_offset, 32)
+    }
+
+    /// 读取长度前缀字段：len(4) + data，校验长度恰好为 expected
+    fn read_len_prefixed(&self, payload: &[u8], base: usize, expected: usize) -> StcResult<Vec<u8>> {
+        if payload.len() < base + 4 {
+            return Err(StcError::InvalidFrame("payload too short".into()));
+        }
+        let len = u32::from_le_bytes([
+            payload[base],
+            payload[base + 1],
+            payload[base + 2],
+            payload[base + 3],
+        ]) as usize;
+        let start = base + 4;
+        let end = start + len;
+        if payload.len() < end || len != expected {
+            return Err(StcError::InvalidFrame("length mismatch".into()));
         }
         Ok(payload[start..end].to_vec())
     }

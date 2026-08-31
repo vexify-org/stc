@@ -1,6 +1,6 @@
 //! STC 连接 - 完整连接管理
 
-use crate::common::frame::StcFrame;
+use crate::common::frame::{FrameFlags, StcFrame};
 use crate::common::types::{ConnectionId, HandshakeState};
 use crate::common::{StcError, StcResult};
 use crate::l0::sender::PhysicalSender;
@@ -10,26 +10,24 @@ use bytes::BytesMut;
 use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 /// STC 连接
+#[derive(Clone)]
 pub struct StcConnection {
     pub conn_id: ConnectionId,
     pub peer_addr: SocketAddr,
-    sender: Arc<Mutex<PhysicalSender>>,
+    sender: Arc<PhysicalSender>,
     handshake: Arc<Mutex<HandshakeManager>>,
-    mux: StreamMux,
+    mux: Arc<StreamMux>,
     /// 来自应用层的发送请求
     cmd_tx: mpsc::UnboundedSender<ConnCmd>,
-    cmd_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<ConnCmd>>>>,
 }
 
 /// 连接级命令
 pub enum ConnCmd {
     Send { stream_id: u32, data: Vec<u8>, reply: oneshot::Sender<StcResult<()>> },
-    Close { reply: oneshot::Sender<StcResult<()>> },
 }
 
 impl StcConnection {
@@ -37,52 +35,92 @@ impl StcConnection {
     pub fn new(
         conn_id: ConnectionId,
         peer_addr: SocketAddr,
-        sender: PhysicalSender,
+        sender: Arc<PhysicalSender>,
         handshake: HandshakeManager,
         mux: StreamMux,
     ) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         Self {
             conn_id,
             peer_addr,
-            sender: Arc::new(Mutex::new(sender)),
+            sender,
             handshake: Arc::new(Mutex::new(handshake)),
-            mux,
+            mux: Arc::new(mux),
             cmd_tx,
-            cmd_rx: Arc::new(Mutex::new(Some(cmd_rx))),
         }
     }
 
-    /// 发送数据到指定流
+    /// 发送数据到指定流：加密后组装 DATA 帧发出
     pub async fn send(&self, stream_id: u32, data: Vec<u8>) -> StcResult<()> {
-        let stream = self.mux.get_stream(stream_id)
+        self.mux.get_stream(stream_id)
             .ok_or(StcError::StreamNotFound(stream_id))?;
 
-        stream.write(data).await;
+        // 加密（内部保证 nonce 唯一）
+        let (seq, salt, ciphertext) = {
+            let mut hs = self.handshake.lock();
+            hs.encrypt_secret(&data)?
+        };
 
+        let frame = StcFrame::new_data_with(self.conn_id, stream_id, seq, salt, ciphertext);
+        let mut buf = BytesMut::with_capacity(crate::common::frame::MAX_FRAME_SIZE);
+        frame.encode(&mut buf)?;
+
+        self.sender.send_to(&buf, &self.peer_addr).await?;
+        debug!(conn_id = self.conn_id, stream_id, len = data.len(), "Data sent");
         Ok(())
     }
 
-    /// 接收数据（轮询命令通道 + 接收缓冲区）
+    /// 手动组装并发送加密数据（供流驱动使用）
+    pub async fn send_frame(&self, frame: &StcFrame) -> StcResult<()> {
+        let mut buf = BytesMut::with_capacity(crate::common::frame::MAX_FRAME_SIZE);
+        frame.encode(&mut buf)?;
+        self.sender.send_to(&buf, &self.peer_addr).await?;
+        Ok(())
+    }
+
+    /// 处理对端发来的帧（服务端接收循环调用）：解密并按流路由
+    pub fn handle_incoming(&self, frame: &StcFrame) -> StcResult<()> {
+        if frame.conn_id != self.conn_id {
+            return Err(StcError::InvalidFrame("conn_id mismatch".into()));
+        }
+        if frame.flags.contains(FrameFlags::DATA) {
+            let mut salt = [0u8; 16];
+            salt.copy_from_slice(&frame.salt);
+            let plaintext = {
+                let hs = self.handshake.lock();
+                hs.decrypt_secret(frame.seq, &salt, &frame.payload)?
+            };
+            // 确保流存在，再投递
+            self.mux.register_stream(frame.stream_id)?;
+            self.mux.deliver_to_stream(frame.stream_id, plaintext)?;
+        } else if frame.flags.contains(FrameFlags::FIN) {
+            self.mux.close_stream(frame.stream_id);
+        } else if frame.flags.contains(FrameFlags::CLOSE) {
+            self.mux.close_all();
+        }
+        Ok(())
+    }
+
+    /// 客户端接收数据：从 socket 读取并解帧解密
     pub async fn recv(&self, buf: &mut [u8]) -> StcResult<usize> {
-        // 从底层读取并路由到流
         let mut raw_buf = vec![0u8; 1500];
-        let sender = self.sender.lock();
-        let (n, _addr) = sender.recv_from(&mut raw_buf).await?;
+        let (n, _addr) = self.sender.recv_from(&mut raw_buf).await?;
 
-        // 解帧
         let frame = StcFrame::decode(&raw_buf[..n])?;
-
-        // 解密
-        let mut hs = self.handshake.lock();
-        if let Some(cipher) = hs.cipher_mut() {
-            let decrypted = cipher.decrypt(&frame.payload, &frame.salt, frame.seq)?;
-            let copy_len = decrypted.len().min(buf.len());
-            buf[..copy_len].copy_from_slice(&decrypted[..copy_len]);
-            return Ok(copy_len);
+        if frame.conn_id != self.conn_id {
+            return Ok(0);
         }
 
-        Err(StcError::Encryption("no cipher established".into()))
+        if frame.flags.contains(FrameFlags::DATA) {
+            let mut salt = [0u8; 16];
+            salt.copy_from_slice(&frame.salt);
+            let hs = self.handshake.lock();
+            let plaintext = hs.decrypt_secret(frame.seq, &salt, &frame.payload)?;
+            let copy_len = plaintext.len().min(buf.len());
+            buf[..copy_len].copy_from_slice(&plaintext[..copy_len]);
+            return Ok(copy_len);
+        }
+        Ok(0)
     }
 
     /// 打开新流
@@ -92,7 +130,7 @@ impl StcConnection {
 
     /// 获取多路复用器引用
     pub fn mux(&self) -> &StreamMux {
-        &self.mux
+        self.mux.as_ref()
     }
 
     /// 获取握手状态
@@ -106,8 +144,7 @@ impl StcConnection {
         let frame = StcFrame::new_close(self.conn_id);
         let mut buf = BytesMut::with_capacity(64);
         frame.encode(&mut buf)?;
-        let sender = self.sender.lock();
-        sender.send_to(&buf, &self.peer_addr).await?;
+        self.sender.send_to(&buf, &self.peer_addr).await?;
 
         self.mux.close_all();
         info!(conn_id = self.conn_id, "Connection closed");

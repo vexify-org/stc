@@ -22,7 +22,7 @@ mod test {
 
     #[test]
     fn test_syn_frame() {
-        let frame = StcFrame::new_syn(999, vec![0u8; 32], None);
+        let frame = StcFrame::new_syn(999, vec![0u8; 32], vec![0u8; 32], None);
         assert!(frame.flags.contains(FrameFlags::SYN));
         assert_eq!(frame.conn_id, 999);
     }
@@ -42,12 +42,13 @@ mod test {
         let key = [0xABu8; 32];
         let cipher = StcCipher::new(&key);
 
-        let mut salt = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+        // 显式 nonce：握手层保证每连接唯一
+        let nonce = [0x01u8; 12];
+        let aad = b"aad-context";
 
         let plaintext = b"Secret STC message";
-        let encrypted = cipher.encrypt(plaintext, &salt, 100).unwrap();
-        let decrypted = cipher.decrypt(&encrypted, &salt, 100).unwrap();
+        let encrypted = cipher.encrypt(plaintext, &nonce, aad).unwrap();
+        let decrypted = cipher.decrypt(&encrypted, &nonce, aad).unwrap();
 
         assert_eq!(plaintext.to_vec(), decrypted);
     }

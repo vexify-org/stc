@@ -57,7 +57,24 @@ pub struct StcFrame {
 impl StcFrame {
     /// 创建一个新的 DATA 帧
     pub fn new_data(conn_id: ConnectionId, stream_id: u32, seq: u32, payload: Vec<u8>) -> Self {
-        let salt = rand::random();
+        Self {
+            flags: FrameFlags::DATA,
+            conn_id,
+            stream_id,
+            seq,
+            salt: rand::random(),
+            payload,
+        }
+    }
+
+    /// 创建 DATA 帧（携带显式 salt，供已加密 payload 使用）
+    pub fn new_data_with(
+        conn_id: ConnectionId,
+        stream_id: u32,
+        seq: u32,
+        salt: [u8; SALT_LEN],
+        payload: Vec<u8>,
+    ) -> Self {
         Self {
             flags: FrameFlags::DATA,
             conn_id,
@@ -69,11 +86,18 @@ impl StcFrame {
     }
 
     /// 创建 SYN 帧（握手第一步，携带 -1-RTT 票据）
-    pub fn new_syn(conn_id: ConnectionId, fingerprint: Vec<u8>, ticket: Option<Vec<u8>>) -> Self {
+    /// payload: fp_len(4) + fingerprint + pk_len(4) + client_public_key + has_ticket(1) [+ len(4) + ticket]
+    pub fn new_syn(
+        conn_id: ConnectionId,
+        fingerprint: Vec<u8>,
+        public_key: Vec<u8>,
+        ticket: Option<Vec<u8>>,
+    ) -> Self {
         let mut payload = Vec::new();
-        // 4 bytes fingerprint length + fingerprint + optional ticket
         payload.extend_from_slice(&(fingerprint.len() as u32).to_le_bytes());
         payload.extend_from_slice(&fingerprint);
+        payload.extend_from_slice(&(public_key.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&public_key);
         if let Some(t) = ticket {
             payload.push(1); // has ticket flag
             payload.extend_from_slice(&(t.len() as u32).to_le_bytes());
