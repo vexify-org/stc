@@ -79,15 +79,14 @@ where
     // 启动事件循环
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<StcEvent>();
 
-    // 接收循环（独立任务）
-    let recv_sender = PhysicalSender::bind(config.bind_addr, config.initial_mtu).await?;
+    // 接收循环（独立任务），复用同一个 UDP socket，避免重复绑定同一端口
     let event_tx_clone = event_tx.clone();
     let config_clone = config.clone();
 
     tokio::spawn(async move {
         let mut buf = vec![0u8; 1500];
         loop {
-            match recv_sender.recv_from(&mut buf).await {
+            match sender.recv_from(&mut buf).await {
                 Ok((n, peer_addr)) => {
                     match StcFrame::decode(&buf[..n]) {
                         Ok(frame) => {

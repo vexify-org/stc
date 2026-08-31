@@ -13,7 +13,11 @@ use crate::common::{StcError, StcResult};
 use crate::crypto::cipher::StcCipher;
 use crate::crypto::key_exchange::{self, KeyExchange};
 use crate::l1::session::SessionCache;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use rand::RngCore;
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -153,20 +157,18 @@ impl HandshakeManager {
         Ok(())
     }
 
-    /// 尝试 -1-RTT 模式：使用票据中的密钥材料
+    /// 尝试 -1-RTT 模式
+    ///
+    /// 票据中的密钥材料由服务端主密钥加密（AEAD），客户端无法还原出原始会话密钥，
+    /// 只能将票据原样回传由服务端解密恢复。这里仅校验票据有效性，不再把密文当密钥使用。
     pub fn try_ticket_recovery(&mut self) -> StcResult<bool> {
         if let Some(ref ticket) = self.current_ticket {
             if ticket.is_expired() {
                 return Err(StcError::TicketExpired);
             }
-
-            // 使用票据中的加密密钥材料派生密钥
-            let key_bytes: [u8; 32] = ticket.encrypted_secret.as_slice().try_into()
-                .map_err(|_| StcError::TicketExpired)?;
-
-            self.cipher = Some(StcCipher::new(&key_bytes));
-            info!("-1-RTT ticket recovery: cipher restored");
-            return Ok(true);
+            // 会话密钥由服务端在收到票据后解密恢复；本端不持有明文密钥材料，
+            // 因此不做 -1-RTT 密钥恢复（避免把密文直接当作对称密钥的严重安全漏洞）。
+            return Ok(false);
         }
         Ok(false)
     }
@@ -282,9 +284,11 @@ impl HandshakeManager {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        // 使用随机密钥作为票据的密钥材料（实际应使用安全存储）
+        // 生成随机会话密钥材料，并用服务端主密钥加密后再随票据下发，
+        // 避免原始密钥在网络上明文暴露。
         let mut secret = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut secret);
+        rand::thread_rng().fill_bytes(&mut secret);
+        let encrypted_secret = encrypt_ticket_secret(&secret)?;
 
         Ok(SessionTicket {
             ticket_id: rand::random(),
@@ -292,7 +296,7 @@ impl HandshakeManager {
             fingerprint: self.local_fingerprint.clone(),
             created_at: now,
             expires_at: now + 86400,
-            encrypted_secret: secret.to_vec(),
+            encrypted_secret,
         })
     }
 
@@ -337,5 +341,80 @@ impl HandshakeManager {
             expires_at,
             encrypted_secret,
         })
+    }
+}
+
+/// 服务端主密钥：仅服务端持有，用于加密会话票据中的密钥材料。
+fn server_master_key() -> &'static [u8; 32] {
+    static MASTER_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    MASTER_KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        key
+    })
+}
+
+/// 加密票据密钥材料。返回：salt(16) || nonce(12) || ciphertext
+fn encrypt_ticket_secret(secret: &[u8; 32]) -> StcResult<Vec<u8>> {
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt);
+
+    let wrap_key = key_exchange::derive_key(server_master_key(), &salt, b"stc-ticket-wrap-v1")?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&wrap_key)
+        .map_err(|e| StcError::Encryption(format!("ticket wrap key: {}", e)))?;
+
+    let mut nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), secret.as_slice())
+        .map_err(|e| StcError::Encryption(format!("ticket encrypt: {}", e)))?;
+
+    let mut out = Vec::with_capacity(16 + 12 + ciphertext.len());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// 解密票据密钥材料，供服务端在收到 -1-RTT 票据时恢复会话密钥。
+/// 目前尚未接入服务端 -1-RTT 校验流程，仅供测试验证加解密闭环。
+#[allow(dead_code)]
+fn decrypt_ticket_secret(encoded: &[u8]) -> StcResult<[u8; 32]> {
+    if encoded.len() < 16 + 12 + 16 {
+        return Err(StcError::InvalidFrame("ticket secret too short".into()));
+    }
+    let salt = &encoded[0..16];
+    let nonce = &encoded[16..28];
+    let ciphertext = &encoded[28..];
+
+    let wrap_key = key_exchange::derive_key(server_master_key(), salt, b"stc-ticket-wrap-v1")?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&wrap_key)
+        .map_err(|e| StcError::Encryption(format!("ticket wrap key: {}", e)))?;
+
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .map_err(|e| StcError::Encryption(format!("ticket decrypt: {}", e)))?;
+
+    plaintext
+        .try_into()
+        .map_err(|_| StcError::InvalidFrame("ticket secret length mismatch".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ticket_secret_encrypt_roundtrip() {
+        let secret = [0x5a; 32];
+        let encoded = encrypt_ticket_secret(&secret).unwrap();
+        // 密文必须不等于明文，保证原始密钥不会出现在网络上
+        let has_raw = encoded
+            .windows(32)
+            .any(|w| w == secret.as_slice());
+        assert!(!has_raw, "ticket must not expose plaintext secret");
+
+        let decrypted = decrypt_ticket_secret(&encoded).unwrap();
+        assert_eq!(decrypted, secret);
     }
 }

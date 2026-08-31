@@ -123,9 +123,9 @@ impl CongestionController {
             self.bytes_in_flight = 0;
         }
 
-        // 更新带宽估计
+        // 更新带宽估计（bytes_acked / RTT 秒数，单位为 bytes/sec）
         if !self.rtt_last.is_zero() {
-            let instant_bw = (bytes_acked as f64 / self.rtt_last.as_secs_f64()) * 1e9;
+            let instant_bw = bytes_acked as f64 / self.rtt_last.as_secs_f64();
             self.bw_est = self.bw_est * 0.875 + instant_bw * 0.125; // EWMA
         }
     }
